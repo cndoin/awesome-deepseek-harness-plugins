@@ -1,0 +1,93 @@
+name: Link check
+
+# This repository is a curated directory: no code to test, no build to run. Its one real failure
+# mode is dead links — a listed plugin gets renamed, archived or deleted and the entry becomes a
+# dead end that nothing detects.
+#
+# Baseline at the time this workflow was added: 287 distinct repositories, every one of them
+# resolving. So a failure here is news, not pre-existing rot.
+#
+# Links are resolved through the GitHub API rather than by fetching each host: it is faster, it
+# does not rate-limit third parties, and it distinguishes "repository no longer exists" from "page
+# returned 404".
+#
+# THRESHOLD. A curated list decays gradually. A check that fails on the first renamed upstream
+# project gets muted within a week, so this prints every dead entry and only fails past 5%.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    # Weekly: links rot on their own schedule, not ours.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    name: README links resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract and check every github.com link
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          grep -ohE 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' README.md README.zh.md 2>/dev/null \
+            | sed -E 's#https://github\.com/##; s#\.git$##' \
+            | sort -u > /tmp/repos.txt || true
+
+          total=$(wc -l < /tmp/repos.txt)
+          echo "checking $total distinct repositories"
+          if [ "$total" -lt 50 ]; then
+            echo "expected at least 50 links in a curated list of this size; found $total"
+            exit 1
+          fi
+
+          # Bounded concurrency: 287 sequential calls is slow and fragile, unbounded hammers the API.
+          check_one() {
+            slug="$1"
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$slug")
+            if [ "$code" = "404" ]; then
+              echo "DEAD $slug"
+            elif [ "$code" != "200" ]; then
+              echo "SKIP $slug $code"
+            fi
+          }
+          export -f check_one
+          export GH_TOKEN
+
+          # 8 at a time keeps the run under a minute without tripping secondary rate limits.
+          xargs -P 8 -I {} bash -c 'check_one "{}"' < /tmp/repos.txt > /tmp/results.txt || true
+
+          dead=$(grep -c '^DEAD' /tmp/results.txt || true)
+          skipped=$(grep -c '^SKIP' /tmp/results.txt || true)
+
+          echo ""
+          echo "dead: $dead / $total"
+          echo "unreachable (not counted as dead): $skipped"
+          if [ "$dead" -gt 0 ]; then
+            echo ""
+            echo "Dead entries:"
+            grep '^DEAD' /tmp/results.txt
+          fi
+
+          limit=$(( total / 20 ))
+          if [ "$dead" -gt "$limit" ]; then
+            echo ""
+            echo "FAIL: $dead dead links exceeds the threshold of $limit (5% of $total)"
+            exit 1
+          fi
+
+          echo ""
+          echo "OK: within the threshold (limit $limit)"
